@@ -205,6 +205,93 @@ function getRefSha(repoPath, ref) {
 		return null;
 	}
 }
+var TAG_REF_PREFIX = "refs/tags/";
+/** Parse `git ls-remote --tags` output; skip peeled `^{}` lines. */
+function parseLsRemoteTags(output) {
+	const tags = /* @__PURE__ */ new Map();
+	for (const line of output.split("\n")) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		const tab = trimmed.indexOf("	");
+		if (tab < 0) continue;
+		const sha = trimmed.slice(0, tab).trim();
+		const ref = trimmed.slice(tab + 1).trim();
+		if (!sha || !ref.startsWith(TAG_REF_PREFIX) || ref.endsWith("^{}")) continue;
+		const name = ref.slice(10);
+		if (name) tags.set(name, sha);
+	}
+	return tags;
+}
+/** Tag create/update/delete ops to make origin match upstream. */
+function listMirrorTagDiff(upstreamTags, originTags) {
+	const entries = [];
+	for (const [name, sha] of upstreamTags) {
+		const originSha = originTags.get(name);
+		if (originSha === void 0) entries.push({
+			Name: name,
+			Action: "create"
+		});
+		else if (originSha !== sha) entries.push({
+			Name: name,
+			Action: "update"
+		});
+	}
+	for (const name of originTags.keys()) if (!upstreamTags.has(name)) entries.push({
+		Name: name,
+		Action: "delete"
+	});
+	entries.sort((a, b) => a.Name.localeCompare(b.Name));
+	return entries;
+}
+function listRemoteTags(repoPath, remote) {
+	return parseLsRemoteTags(runGitText(repoPath, [
+		"ls-remote",
+		"--tags",
+		remote
+	]));
+}
+/** @returns true when at least one tag create/update/delete succeeded. */
+function syncMirrorTags(repoPath, logger) {
+	logger.write("Listing tag diff (upstream vs origin)");
+	const diff = listMirrorTagDiff(listRemoteTags(repoPath, "upstream"), listRemoteTags(repoPath, "origin"));
+	if (diff.length === 0) {
+		logger.write("No tag updates");
+		return false;
+	}
+	logger.write(`Applying ${diff.length} tag change(s) one at a time`);
+	let changed = false;
+	for (let index = 0; index < diff.length; index++) {
+		const entry = diff[index];
+		const ref = `${TAG_REF_PREFIX}${entry.Name}`;
+		logger.write(`Tag ${entry.Action}: ${entry.Name} (${index + 1}/${diff.length})`);
+		try {
+			if (entry.Action === "delete") runGit(repoPath, [
+				"push",
+				"--delete",
+				"origin",
+				ref
+			], {}, 5, logger);
+			else {
+				runGit(repoPath, [
+					"fetch",
+					"upstream",
+					`+${ref}:${ref}`
+				], {}, 5, logger);
+				runGit(repoPath, [
+					"push",
+					"--force",
+					"origin",
+					ref
+				], {}, 5, logger);
+			}
+			changed = true;
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			logger.write(`Tag ${entry.Action} failed for ${entry.Name}: ${message}`, "Warn");
+		}
+	}
+	return changed;
+}
 function ensureUpstreamRemote(repoPath, upstreamUrl) {
 	try {
 		runGit(repoPath, [
@@ -326,34 +413,23 @@ function runMirrorSync(input) {
 		Logger: input.Logger
 	}));
 	const advancedBranches = branches.filter((branch) => branch.Advanced);
-	if (input.Config.SyncTags ?? true) {
-		input.Logger.write("Syncing tags from upstream");
-		runGit(input.RepoPath, [
-			"fetch",
-			"upstream",
-			"--tags"
-		], {}, 5, input.Logger);
-		try {
-			runGit(input.RepoPath, [
-				"push",
-				"origin",
-				"--tags"
-			], {}, 5, input.Logger);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			input.Logger.write(`Tag push failed: ${message}`, "Warn");
-		}
+	const branchAdvanced = advancedBranches.length > 0;
+	let tagsChanged = false;
+	if (input.Config.SyncTags ?? true) try {
+		tagsChanged = syncMirrorTags(input.RepoPath, input.Logger);
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		input.Logger.write(`Tag sync failed: ${message}`, "Warn");
 	}
 	const primary = advancedBranches[0] ?? null;
 	const notify = getMirrorSyncNotify(input.Config);
-	const advanced = advancedBranches.length > 0;
 	return {
-		Advanced: advanced,
+		Advanced: branchAdvanced || tagsChanged,
 		PrimarySha: primary?.AfterSha ?? null,
 		PrimaryRef: primary ? `refs/heads/${primary.Mirror}` : null,
 		Notify: notify,
 		Branches: branches,
-		DispatchMirrorMerge: advanced && notify.Enabled
+		DispatchMirrorMerge: branchAdvanced && notify.Enabled
 	};
 }
 function writeGitHubOutput(path, result) {

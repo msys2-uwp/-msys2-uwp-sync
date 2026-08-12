@@ -7,7 +7,9 @@ import { describe, expect, test } from 'vitest';
 import {
   configureMirrorSyncPushTransport,
   getMirrorSyncNotify,
+  listMirrorTagDiff,
   mirrorBranchNeedsUpdate,
+  parseLsRemoteTags,
   resolveDispatchMirrorMerge,
   runMirrorSync,
   shouldDispatchMirrorMerge,
@@ -55,6 +57,44 @@ describe('mirrorBranchNeedsUpdate', () => {
     expect(mirrorBranchNeedsUpdate(null, 'abc')).toBe(true);
     expect(mirrorBranchNeedsUpdate('abc', 'def')).toBe(true);
     expect(mirrorBranchNeedsUpdate('abc', 'abc')).toBe(false);
+  });
+});
+
+describe('parseLsRemoteTags', () => {
+  test('keeps tag refs and skips peeled lines', () => {
+    const tags = parseLsRemoteTags(
+      [
+        'aaa111\trefs/tags/v1.0',
+        'aaa111\trefs/tags/v1.0^{}',
+        'bbb222\trefs/tags/v2.0',
+        '',
+        'ccc333\trefs/heads/master'
+      ].join('\n')
+    );
+    expect([...tags.entries()]).toEqual([
+      ['v1.0', 'aaa111'],
+      ['v2.0', 'bbb222']
+    ]);
+  });
+});
+
+describe('listMirrorTagDiff', () => {
+  test('lists create, update, and delete actions', () => {
+    const upstream = new Map([
+      ['v1.0', 'aaa'],
+      ['v2.0', 'bbb'],
+      ['v3.0', 'ccc']
+    ]);
+    const origin = new Map([
+      ['v1.0', 'aaa'],
+      ['v2.0', 'old'],
+      ['stale', 'ddd']
+    ]);
+    expect(listMirrorTagDiff(upstream, origin)).toEqual([
+      { Name: 'stale', Action: 'delete' },
+      { Name: 'v2.0', Action: 'update' },
+      { Name: 'v3.0', Action: 'create' }
+    ]);
   });
 });
 
@@ -257,6 +297,78 @@ describe('runMirrorSync', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test(
+    'syncs only tags that differ from origin',
+    () => {
+      const root = mkdtempSync(join(tmpdir(), 'msys2-apiss-mirror-sync-tags-'));
+      try {
+        const upstreamPath = join(root, 'upstream');
+        const mirrorPath = join(root, 'mirror');
+        const originPath = join(root, 'origin.git');
+
+        initRepo(upstreamPath);
+        writeFileSync(join(upstreamPath, 'pkg.txt'), 'pkg\n', 'utf8');
+        runGit(upstreamPath, ['add', 'pkg.txt']);
+        runGit(upstreamPath, ['commit', '-m', 'upstream package']);
+        runGit(upstreamPath, ['tag', 'v1.0']);
+
+        runGit(null, ['init', '--bare', originPath]);
+        initRepo(mirrorPath);
+        runGit(mirrorPath, ['remote', 'add', 'origin', originPath]);
+
+        runMirrorSync({
+          RepoPath: mirrorPath,
+          Config: mirrorConfig(upstreamPath, { SyncTags: true }),
+          Logger: noopLogger
+        });
+        expect(runGit(originPath, ['rev-parse', 'refs/tags/v1.0']).trim()).toBe(
+          runGit(upstreamPath, ['rev-parse', 'refs/tags/v1.0']).trim()
+        );
+
+        writeFileSync(join(upstreamPath, 'pkg.txt'), 'pkg2\n', 'utf8');
+        runGit(upstreamPath, ['add', 'pkg.txt']);
+        runGit(upstreamPath, ['commit', '-m', 'second']);
+        runGit(upstreamPath, ['tag', 'v2.0']);
+        runGit(upstreamPath, ['tag', '-f', 'v1.0']);
+
+        runMirrorSync({
+          RepoPath: mirrorPath,
+          Config: mirrorConfig(upstreamPath, { SyncTags: true }),
+          Logger: noopLogger
+        });
+        expect(runGit(originPath, ['rev-parse', 'refs/tags/v2.0']).trim()).toBe(
+          runGit(upstreamPath, ['rev-parse', 'refs/tags/v2.0']).trim()
+        );
+        expect(runGit(originPath, ['rev-parse', 'refs/tags/v1.0']).trim()).toBe(
+          runGit(upstreamPath, ['rev-parse', 'refs/tags/v1.0']).trim()
+        );
+
+        runGit(originPath, [
+          'update-ref',
+          'refs/tags/stale-only',
+          runGit(originPath, ['rev-parse', 'refs/tags/v1.0']).trim()
+        ]);
+        const tagOnly = runMirrorSync({
+          RepoPath: mirrorPath,
+          Config: mirrorConfig(upstreamPath, {
+            SyncTags: true,
+            Notify: {
+              Enabled: true,
+              Repository: 'cygapiss/msys2-apiss'
+            }
+          }),
+          Logger: noopLogger
+        });
+        expect(() => runGit(originPath, ['rev-parse', 'refs/tags/stale-only'])).toThrow();
+        expect(tagOnly.Advanced).toBe(true);
+        expect(tagOnly.DispatchMirrorMerge).toBe(false);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    30_000
+  );
 
   test('sets DispatchMirrorMerge when advanced and notify enabled', () => {
     const root = mkdtempSync(join(tmpdir(), 'msys2-apiss-mirror-sync-dispatch-'));

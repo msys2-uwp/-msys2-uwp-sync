@@ -18,7 +18,10 @@ For each `Branches[]` entry in `config/mirror-sync/<repo>.json`:
 2. `git fetch upstream <UpstreamBranch>`
 3. Compare with `origin/<MirrorBranch>` (content branch, not tooling branch)
 4. If different: force-push upstream tip to the mirror content branch (`PushViaSsh` when set)
-5. If `SyncTags`: fetch and push tags
+5. If `SyncTags`: `ls-remote --tags` upstream vs origin; fetch/force-push each missing
+   or changed tag one at a time; delete each origin-only tag one at a time (no full
+   `--tags` fetch; per-tag warn and continue on failure). Large catch-up is slow by
+   design. If tag listing or a per-tag op fails, warn and continue (empty tag list is OK).
 
 Content branches (`master` or configured `Mirror`) hold pure upstream history with
 **no workflow files**. Workflow YAML and the bundled CLI run from
@@ -29,6 +32,7 @@ Content branches (`master` or configured `Mirror`) hold pure upstream history wi
 | Tips already match | No push; mirror-merge not notified |
 | Content branch advanced, `Notify.Enabled: false` | Mirror updated only |
 | Content branch advanced, `Notify.Enabled: true` | Dispatch mirror-merge ([`mirror-merge.md`](mirror-merge.md)) |
+| Tags only changed | `advanced=true`; mirror-merge not notified |
 
 Package mirrors (`MSYS2-packages`, `MINGW-packages`) use `Notify.Enabled: true`.
 Mirror-only repos set `Notify.Enabled: false`.
